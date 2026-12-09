@@ -63,7 +63,19 @@ export default function CreatePettyCashRequestPage() {
           return;
         }
 
-        const loadedUsers: UserOption[] = data.users || [];
+        // const loadedUsers: UserOption[] = data.users || [];
+        const allUsers: UserOption[] = data.users || [];
+
+const loadedUsers =
+  session.roleLabel?.trim().toLowerCase() === "company user"
+    ? allUsers.filter(
+        (u) =>
+          u.full_name.trim().toLowerCase() ===
+          session.fullName.trim().toLowerCase()
+      )
+    : allUsers;
+
+    
         const activeCats: CategoryOption[] = (data.categories || []).filter(
           (c: CategoryOption) => String(c.status).toUpperCase() === "ACTIVE"
         );
