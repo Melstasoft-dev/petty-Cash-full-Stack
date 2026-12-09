@@ -48,6 +48,7 @@ export type SidebarRole =
   | "Admin"
   | "Finance"
   | "Company User"
+  | "Supervisor"
   | "Approver"
   | "Auditor";
 
@@ -56,6 +57,24 @@ type SidebarProps = {
   onNavigate?: (page: string) => void;
   userRole?: SidebarRole;
 };
+
+const companyUserMenuItems: MenuItem[] = [
+  { label: "Dashboard", path: "/dashboard/company-user", icon: LayoutDashboard },
+  { label: "My Requests", path: "/dashboard/requests", icon: ClipboardList },
+  { label: "Create IOU Request", path: "/dashboard/requests/iou", icon: PlusCircle },
+  { label: "IOU Settlements", path: "/dashboard/iou-settlements", icon: RefreshCw },
+  { label: "Settlement Submission", path: "/dashboard/iou-settlements/submit", icon: FileCheck },
+  { label: "Receipt / Attachment Management", path: "/dashboard/receipts", icon: FileText },
+];
+
+const supervisorMenuItems: MenuItem[] = [
+  { label: "Dashboard", path: "/dashboard/company-user", icon: LayoutDashboard },
+  { label: "Department Requests", path: "/dashboard/requests", icon: ClipboardList },
+  { label: "Create IOU Request", path: "/dashboard/requests/iou", icon: PlusCircle },
+  { label: "IOU Settlements", path: "/dashboard/iou-settlements", icon: RefreshCw },
+  { label: "Settlement Submission", path: "/dashboard/iou-settlements/submit", icon: FileCheck },
+  { label: "Receipt / Attachment Management", path: "/dashboard/receipts", icon: FileText },
+];
 
 const menuSections: MenuSection[] = [
   {
@@ -98,14 +117,12 @@ const menuSections: MenuSection[] = [
   {
     label: "Company User",
     icon: Building2,
-    items: [
-      { label: "Dashboard", path: "/dashboard/company-user", icon: LayoutDashboard },
-      { label: "My Requests", path: "/dashboard/requests", icon: ClipboardList },
-      { label: "Create IOU Request", path: "/dashboard/requests/iou", icon: PlusCircle },
-      { label: "IOU Settlements", path: "/dashboard/iou-settlements", icon: RefreshCw },
-      { label: "Settlement Submission", path: "/dashboard/iou-settlements/submit", icon: FileCheck },
-      { label: "Receipt / Attachment Management", path: "/dashboard/receipts", icon: FileText },
-    ],
+    items: companyUserMenuItems,
+  },
+  {
+    label: "Supervisor",
+    icon: ClipboardCheck,
+    items: supervisorMenuItems,
   },
   {
     label: "Approver",
@@ -133,6 +150,9 @@ function normalizeRoleToSection(rawRole: string): SidebarRole | null {
   if (cleaned === "admin" || cleaned === "system administrator") return "Admin";
   if (cleaned === "financial user" || cleaned === "finance") return "Finance";
   if (cleaned === "company user") return "Company User";
+  if (cleaned === "supervisor" || cleaned === "department supervisor") {
+    return "Supervisor";
+  }
   if (cleaned === "approver") return "Approver";
   if (cleaned === "auditor") return "Auditor";
   return null;
@@ -181,20 +201,34 @@ export default function Sidebar({
   }, []);
 
   const allowedSections = useMemo<SidebarRole[]>(() => {
-  if (storedSections && storedSections.length > 0) {
-    if (storedSections.includes("Admin")) {
-      return ["Admin", "Finance", "Company User", "Approver", "Auditor"];
+    if (storedSections && storedSections.length > 0) {
+      if (storedSections.includes("Admin")) {
+        return [
+          "Admin",
+          "Finance",
+          "Company User",
+          "Supervisor",
+          "Approver",
+          "Auditor",
+        ];
+      }
+      return storedSections;
     }
-    return storedSections;
-  }
-  if (userRole) {
-    if (userRole === "Admin") {
-      return ["Admin", "Finance", "Company User", "Approver", "Auditor"];
+    if (userRole) {
+      if (userRole === "Admin") {
+        return [
+          "Admin",
+          "Finance",
+          "Company User",
+          "Supervisor",
+          "Approver",
+          "Auditor",
+        ];
+      }
+      return [userRole];
     }
-    return [userRole];
-  }
-  return [];
-}, [storedSections, userRole]);
+    return [];
+  }, [storedSections, userRole]);
 
   const visibleSections = useMemo(
     () =>
@@ -213,7 +247,6 @@ export default function Sidebar({
     );
   };
 
-  // Automatically open the user's role section (or the section matching the active route)
   useEffect(() => {
     if (visibleSections.length === 0) return;
 
@@ -251,7 +284,6 @@ export default function Sidebar({
 
   return (
     <aside className="sidebar">
-      {/* Logo */}
       <div className="sidebar-brand">
         <img
           src="/petty-cash-logo2.png"
@@ -312,7 +344,6 @@ export default function Sidebar({
         })}
       </nav>
 
-      {/* Sign Out button at bottom of sidebar */}
       <div style={{ marginTop: "auto", paddingTop: "12px" }}>
         <button
           type="button"

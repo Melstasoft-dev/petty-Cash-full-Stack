@@ -1,7 +1,7 @@
-
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   Search,
   Users,
@@ -9,59 +9,231 @@ import {
   Circle,
   FileText,
   X,
+  ArrowLeft,
 } from "lucide-react";
 
 import Sidebar from "../../../components/Sidebar";
+import { getActiveSession, getAuthHeaders } from "../../../utils/session";
+import { navigate } from "../../../utils/navigation";
 
-type Attachment = {
-  name: string;
-  type: string;
-  uploaded: string;
+const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
+
+type RequestDetail = {
+  request_id: number;
+  company_id: number;
+  company_name?: string;
+  department_id: number;
+  department_code?: string;
+  requested_by: number;
+  requested_by_name?: string;
+  category_id: number;
+  category_name?: string;
+  request_type: string;
+  amount: string | number;
+  purpose: string;
+  status: string;
+  created_at: string;
+  entered_by_name?: string;
 };
 
-const attachments: Attachment[] = [
-  {
-    name: "Invoice-0412.pdf",
-    type: "Invoice",
-    uploaded: "25 Oct 2026",
-  },
-  {
-    name: "Receipt-photo.jpg",
-    type: "Receipt",
-    uploaded: "25 Oct 2026",
-  },
-];
+type ApprovalEntry = {
+  approval_id: number;
+  approver_id: number;
+  approver_name?: string;
+  action: string;
+  reason?: string | null;
+  action_at: string;
+};
+
+type ReceiptEntry = {
+  receipt_id: number;
+  file_path: string;
+  receipt_label?: string | null;
+  uploaded_at: string;
+  uploaded_by_name?: string;
+};
+
+function formatDateLabel(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+  return d.toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatStatusText(statusUpper: string): string {
+  if (statusUpper === "SUPERVISOR_APPROVED") return "Supervisor Approved";
+  if (statusUpper === "APPROVED") return "Approved";
+  if (statusUpper === "REJECTED") return "Rejected";
+  if (statusUpper === "PAID") return "Paid";
+  if (statusUpper === "SETTLED") return "Settled";
+  return "Pending";
+}
 
 export default function RequestApprovalDetailsPage() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const queryRequestId = searchParams?.get("requestId");
+  const legacyRequestParam = searchParams?.get("request");
+
+  const [requestData, setRequestData] = useState<RequestDetail | null>(null);
+  const [approvals, setApprovals] = useState<ApprovalEntry[]>([]);
+  const [receipts, setReceipts] = useState<ReceiptEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [reason, setReason] = useState("");
-  const [status, setStatus] = useState("Pending approval");
   const [error, setError] = useState("");
+  const [feedback, setFeedback] = useState("");
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [profileName, setProfileName] = useState("Approver");
+  const [profileRole, setProfileRole] = useState("Request approver");
 
-  const handleApprove = () => {
+  const loadRequestForReview = useCallback(async () => {
+    setLoading(true);
     setError("");
-    setStatus("Approved");
-    alert("Request approved successfully.");
-  };
+    try {
+      const session = getActiveSession();
+      setProfileName(session.fullName || "Approver");
+      setProfileRole(session.roleLabel || "Approver");
 
-  const handleReject = () => {
-    if (!reason.trim()) {
+      let targetId: number | null = null;
+      if (queryRequestId && /^\d+$/.test(queryRequestId)) {
+        targetId = Number(queryRequestId);
+      } else if (legacyRequestParam) {
+        const matchDigits = legacyRequestParam.match(/\d+/);
+        if (matchDigits) targetId = Number(matchDigits[0]);
+      }
+
+      if (!targetId) {
+        const listRes = await fetch(`${API_BASE_URL}/api/requests`, {
+          headers: getAuthHeaders(session.token),
+        });
+        const listData = await listRes.json();
+        if (!listRes.ok) {
+          setError(listData.message || "Failed to load requests.");
+          return;
+        }
+        const candidates: RequestDetail[] = Array.isArray(listData.requests)
+          ? listData.requests
+          : [];
+        const nextSupApproved =
+          candidates.find(
+            (r) => String(r.status || "").toUpperCase() === "SUPERVISOR_APPROVED"
+          ) || candidates[0];
+
+        if (!nextSupApproved) {
+          setRequestData(null);
+          return;
+        }
+        targetId = Number(nextSupApproved.request_id);
+      }
+
+      const detailRes = await fetch(
+        `${API_BASE_URL}/api/requests/${targetId}`,
+        {
+          headers: getAuthHeaders(session.token),
+        }
+      );
+      const detailData = await detailRes.json();
+
+      if (!detailRes.ok) {
+        setError(detailData.message || "Failed to load request details.");
+        return;
+      }
+
+      setRequestData(detailData.request || null);
+      setApprovals(detailData.approvals || []);
+      setReceipts(detailData.receipts || []);
+    } catch {
+      setError("Unable to connect to backend server.");
+    } finally {
+      setLoading(false);
+    }
+  }, [queryRequestId, legacyRequestParam]);
+
+  useEffect(() => {
+    loadRequestForReview();
+  }, [loadRequestForReview]);
+
+  const statusUpper = String(requestData?.status || "PENDING").toUpperCase();
+  const canFinalDecide = statusUpper === "SUPERVISOR_APPROVED" && !submitting;
+
+  const handleDecision = async (decision: "APPROVE" | "REJECT") => {
+    if (!requestData) return;
+
+    if (decision === "REJECT" && !reason.trim()) {
       setError("Please enter a reason before rejecting this request.");
       return;
     }
 
     setError("");
-    setStatus("Rejected");
-    alert("Request rejected successfully.");
+    setFeedback("");
+    setSubmitting(true);
+
+    try {
+      const { token } = getActiveSession();
+      const res = await fetch(
+        `${API_BASE_URL}/api/requests/${requestData.request_id}/decision`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...getAuthHeaders(token),
+          },
+          body: JSON.stringify({
+            decision,
+            reason: reason.trim() || undefined,
+          }),
+        }
+      );
+
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.message || "Failed to record approval decision.");
+        return;
+      }
+
+      setReason("");
+      setFeedback(
+        decision === "APPROVE"
+          ? "Request approved and forwarded to Finance for payment."
+          : "Request rejected."
+      );
+      await loadRequestForReview();
+    } catch {
+      setError("Unable to connect to backend server.");
+    } finally {
+      setSubmitting(false);
+    }
   };
+
+  const isIOU = String(requestData?.request_type || "").toUpperCase() === "IOU";
+  const requestNo = requestData
+    ? `${isIOU ? "IOU" : "PCR"}-${String(requestData.request_id).padStart(
+        4,
+        "0"
+      )}`
+    : "—";
+
+  const supervisorApproval = approvals.find(
+    (a) => String(a.action || "").toUpperCase() === "SUPERVISOR_APPROVED"
+  );
+  const finalApproval = approvals.find((a) =>
+    ["APPROVED", "REJECTED"].includes(String(a.action || "").toUpperCase())
+  );
 
   return (
     <div className="admin-layout">
-      {/* Sidebar */}
-      <Sidebar activePage="Requests" />
+      <Sidebar
+        activePage="Request Approval Details"
+        onNavigate={(page: string) => navigate(router, page)}
+      />
 
       <div className="admin-main">
-        {/* Common top header */}
         <header className="admin-topbar">
           <div className="admin-search">
             <Search size={17} />
@@ -78,252 +250,343 @@ export default function RequestApprovalDetailsPage() {
             </div>
 
             <div>
-              <p className="profile-name">Admin User</p>
-              <p className="profile-role">System administrator</p>
+              <p className="profile-name">{profileName}</p>
+              <p className="profile-role">{profileRole}</p>
             </div>
           </div>
         </header>
 
-        {/* Page content */}
         <main className="dashboard-content">
           <div className="approval-page">
             <header className="page-header">
               <div>
                 <h1>Request Approval Details</h1>
-                
               </div>
+
+              <button
+                type="button"
+                className="view-button"
+                onClick={() => router.push("/dashboard/approvals")}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                }}
+              >
+                <ArrowLeft size={15} />
+                Back to Approval Dashboard
+              </button>
             </header>
 
-            <div className="approval-grid">
-              {/* Left column */}
-              <div className="left-column">
-                <section className="approval-card request-card">
-                  <div className="request-heading">
-                    <strong>PCR-2026-0412</strong>
+            {feedback && (
+              <p
+                style={{
+                  color: "#07846d",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  marginBottom: "12px",
+                }}
+              >
+                {feedback}
+              </p>
+            )}
 
-                    <span
-                      className={`status-badge ${
-                        status === "Approved"
-                          ? "approved"
-                          : status === "Rejected"
-                          ? "rejected"
-                          : "pending"
-                      }`}
-                    >
-                      {status}
-                    </span>
-                  </div>
+            {loading ? (
+              <section className="approval-card">
+                <p>Loading request details...</p>
+              </section>
+            ) : !requestData ? (
+              <section className="approval-card">
+                <p>No request selected or available for review.</p>
+              </section>
+            ) : (
+              <div className="approval-grid">
+                <div className="left-column">
+                  <section className="approval-card request-card">
+                    <div className="request-heading">
+                      <strong>{requestNo}</strong>
 
-                  <div className="details-grid">
-                    <div>
-                      <label>Type</label>
-                      <p>Expense</p>
+                      <span
+                        className={`status-badge ${
+                          statusUpper === "APPROVED" ||
+                          statusUpper === "PAID" ||
+                          statusUpper === "SETTLED"
+                            ? "approved"
+                            : statusUpper === "REJECTED"
+                            ? "rejected"
+                            : "pending"
+                        }`}
+                      >
+                        {formatStatusText(statusUpper)}
+                      </span>
                     </div>
 
-                    <div>
-                      <label>Category</label>
-                      <p>Stationery</p>
-                    </div>
-
-                    <div>
-                      <label>Department</label>
-                      <p>IT</p>
-                    </div>
-
-                    <div>
-                      <label>Requested by</label>
-                      <p>Nimal Perera</p>
-                    </div>
-
-                    <div>
-                      <label>Amount</label>
-                      <p>Rs. 4,850.00</p>
-                    </div>
-
-                    <div>
-                      <label>Submitted on</label>
-                      <p>25 Oct 2026</p>
-                    </div>
-
-                    <div>
-                      <label>Purpose</label>
-                      <p>Printer paper and toner for the IT Office</p>
-                    </div>
-
-                    <div>
-                      <label>Payment method</label>
-                      <p>Cash</p>
-                    </div>
-                  </div>
-                </section>
-
-                {/* Attachments */}
-                <section className="approval-card attachments-card">
-                  <h2>Attachments</h2>
-
-                  <div className="attachment-table">
-                    <div className="attachment-row attachment-header">
-                      <span>File</span>
-                      <span>Type</span>
-                      <span>Uploaded</span>
-                      <span></span>
-                    </div>
-
-                    {attachments.map((file) => (
-                      <div className="attachment-row" key={file.name}>
-                        <span className="file-name">
-                          <FileText size={15} />
-                          {file.name}
-                        </span>
-
-                        <span>{file.type}</span>
-                        <span>{file.uploaded}</span>
-
-                        <button
-                          type="button"
-                          className="view-button"
-                          onClick={() => setSelectedFile(file.name)}
-                        >
-                          View
-                        </button>
+                    <div className="details-grid">
+                      <div>
+                        <label>Type</label>
+                        <p>{isIOU ? "IOU" : "Expense"}</p>
                       </div>
-                    ))}
-                  </div>
-                </section>
-
-                {/* Financial review */}
-                <section className="approval-card financial-card">
-                  <h2>Financial review</h2>
-
-                  <p>
-                    Details checked and attachments verified. Forwarded for
-                    approval on 26 Oct 2026.
-                  </p>
-                </section>
-              </div>
-
-              {/* Right column */}
-              <div className="right-column">
-                {/* Decision */}
-                <section className="approval-card decision-card">
-                  <h2>Your decision</h2>
-
-                  <label htmlFor="reason">
-                    Reason (required when rejecting)
-                  </label>
-
-                  <textarea
-                    id="reason"
-                    placeholder="Enter the reason for your decision"
-                    value={reason}
-                    onChange={(e) => {
-                      setReason(e.target.value);
-                      setError("");
-                    }}
-                  />
-
-                  {error && (
-                    <p className="error-message">{error}</p>
-                  )}
-
-                  <div className="decision-actions">
-                    <button
-                      type="button"
-                      className="approve-button"
-                      onClick={handleApprove}
-                      disabled={status !== "Pending approval"}
-                    >
-                      <CheckCircle2 size={16} />
-                      Approve
-                    </button>
-
-                    <button
-                      type="button"
-                      className="reject-button"
-                      onClick={handleReject}
-                      disabled={status !== "Pending approval"}
-                    >
-                      <X size={16} />
-                      Reject
-                    </button>
-                  </div>
-                </section>
-
-                {/* Request history */}
-                <section className="approval-card history-card">
-                  <h2>Request history</h2>
-
-                  <div className="timeline">
-                    <div className="timeline-item completed">
-                      <CheckCircle2 size={18} />
 
                       <div>
-                        <strong>Submitted</strong>
-                        <p>Nimal Perera, 25 Oct 2026</p>
-                      </div>
-                    </div>
-
-                    <div className="timeline-item completed">
-                      <CheckCircle2 size={18} />
-
-                      <div>
-                        <strong>Reviewed and forwarded</strong>
-                        <p>Financial User, 26 Oct 2026</p>
-                      </div>
-                    </div>
-
-                    <div
-                      className={`timeline-item ${
-                        status === "Pending approval"
-                          ? "current"
-                          : "completed"
-                      }`}
-                    >
-                      {status === "Pending approval" ? (
-                        <Circle size={18} />
-                      ) : (
-                        <CheckCircle2 size={18} />
-                      )}
-
-                      <div>
-                        <strong>
-                          {status === "Pending approval"
-                            ? "Waiting for approval"
-                            : status}
-                        </strong>
-
+                        <label>Category</label>
                         <p>
-                          {status === "Pending approval"
-                            ? "Assigned to you"
-                            : "Decision recorded"}
+                          {requestData.category_name ||
+                            `Category #${requestData.category_id}`}
                         </p>
                       </div>
+
+                      <div>
+                        <label>Department</label>
+                        <p>
+                          {requestData.department_code ||
+                            `Dept #${requestData.department_id}`}
+                        </p>
+                      </div>
+
+                      <div>
+                        <label>Requested by</label>
+                        <p>
+                          {requestData.requested_by_name ||
+                            `User #${requestData.requested_by}`}
+                        </p>
+                      </div>
+
+                      <div>
+                        <label>Amount</label>
+                        <p>
+                          Rs.{" "}
+                          {Number(requestData.amount || 0).toLocaleString(
+                            "en-US",
+                            {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            }
+                          )}
+                        </p>
+                      </div>
+
+                      <div>
+                        <label>Submitted on</label>
+                        <p>{formatDateLabel(requestData.created_at)}</p>
+                      </div>
+
+                      <div style={{ gridColumn: "1 / -1" }}>
+                        <label>Purpose</label>
+                        <p>{requestData.purpose}</p>
+                      </div>
                     </div>
-                  </div>
-                </section>
+                  </section>
+
+                  <section className="approval-card attachments-card">
+                    <h2>Attachments</h2>
+
+                    {receipts.length === 0 ? (
+                      <p style={{ color: "#82969c", fontSize: "13px" }}>
+                        No attachments uploaded for this request.
+                      </p>
+                    ) : (
+                      <div className="attachment-table">
+                        <div className="attachment-row attachment-header">
+                          <span>File</span>
+                          <span>Label</span>
+                          <span>Uploaded</span>
+                          <span></span>
+                        </div>
+
+                        {receipts.map((file) => {
+                          const displayName =
+                            file.receipt_label || file.file_path;
+                          return (
+                            <div
+                              className="attachment-row"
+                              key={file.receipt_id}
+                            >
+                              <span className="file-name">
+                                <FileText size={15} />
+                                {displayName}
+                              </span>
+
+                              <span>
+                                {file.uploaded_by_name || "Attachment"}
+                              </span>
+                              <span>{formatDateLabel(file.uploaded_at)}</span>
+
+                              <button
+                                type="button"
+                                className="view-button"
+                                onClick={() => setSelectedFile(displayName)}
+                              >
+                                View
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="approval-card financial-card">
+                    <h2>Supervisor review</h2>
+
+                    <p>
+                      {supervisorApproval
+                        ? `Approved by ${
+                            supervisorApproval.approver_name || "Supervisor"
+                          } on ${formatDateLabel(supervisorApproval.action_at)}${
+                            supervisorApproval.reason
+                              ? ` — "${supervisorApproval.reason}"`
+                              : "."
+                          }`
+                        : "Awaiting supervisor approval."}
+                    </p>
+                  </section>
+                </div>
+
+                <div className="right-column">
+                  <section className="approval-card decision-card">
+                    <h2>Your decision</h2>
+
+                    <label htmlFor="reason">
+                      Reason (required when rejecting)
+                    </label>
+
+                    <textarea
+                      id="reason"
+                      placeholder="Enter the reason for your decision"
+                      value={reason}
+                      onChange={(e) => {
+                        setReason(e.target.value);
+                        setError("");
+                      }}
+                    />
+
+                    {error && <p className="error-message">{error}</p>}
+
+                    <div className="decision-actions">
+                      <button
+                        type="button"
+                        className="approve-button"
+                        onClick={() => handleDecision("APPROVE")}
+                        disabled={!canFinalDecide}
+                      >
+                        <CheckCircle2 size={16} />
+                        {submitting ? "Saving..." : "Approve"}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="reject-button"
+                        onClick={() => handleDecision("REJECT")}
+                        disabled={!canFinalDecide}
+                      >
+                        <X size={16} />
+                        {submitting ? "Saving..." : "Reject"}
+                      </button>
+                    </div>
+                  </section>
+
+                  <section className="approval-card history-card">
+                    <h2>Request history</h2>
+
+                    <div className="timeline">
+                      <div className="timeline-item completed">
+                        <CheckCircle2 size={18} />
+
+                        <div>
+                          <strong>Submitted</strong>
+                          <p>
+                            {requestData.entered_by_name ||
+                              requestData.requested_by_name ||
+                              "User"}
+                            , {formatDateLabel(requestData.created_at)}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div
+                        className={`timeline-item ${
+                          supervisorApproval ? "completed" : "current"
+                        }`}
+                      >
+                        {supervisorApproval ? (
+                          <CheckCircle2 size={18} />
+                        ) : (
+                          <Circle size={18} />
+                        )}
+
+                        <div>
+                          <strong>Supervisor approval</strong>
+                          <p>
+                            {supervisorApproval
+                              ? `${
+                                  supervisorApproval.approver_name ||
+                                  "Supervisor"
+                                }, ${formatDateLabel(
+                                  supervisorApproval.action_at
+                                )}`
+                              : "Pending supervisor"}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div
+                        className={`timeline-item ${
+                          statusUpper === "SUPERVISOR_APPROVED"
+                            ? "current"
+                            : finalApproval ||
+                              ["APPROVED", "PAID", "SETTLED"].includes(
+                                statusUpper
+                              )
+                            ? "completed"
+                            : ""
+                        }`}
+                      >
+                        {finalApproval ||
+                        ["APPROVED", "PAID", "SETTLED"].includes(
+                          statusUpper
+                        ) ? (
+                          <CheckCircle2 size={18} />
+                        ) : (
+                          <Circle size={18} />
+                        )}
+
+                        <div>
+                          <strong>
+                            {statusUpper === "SUPERVISOR_APPROVED"
+                              ? "Waiting for final approval"
+                              : formatStatusText(statusUpper)}
+                          </strong>
+
+                          <p>
+                            {finalApproval
+                              ? `${
+                                  finalApproval.approver_name || "Approver"
+                                }, ${formatDateLabel(finalApproval.action_at)}`
+                              : statusUpper === "SUPERVISOR_APPROVED"
+                              ? "Assigned to Approver"
+                              : "Not yet at final approval stage"}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </main>
       </div>
 
-      {/* Attachment popup */}
       {selectedFile && (
         <div
           className="modal-overlay"
           onClick={() => setSelectedFile(null)}
         >
-          <div
-            className="file-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
+          <div className="file-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-heading">
               <h2>Attachment</h2>
 
-              <button
-                type="button"
-                onClick={() => setSelectedFile(null)}
-              >
+              <button type="button" onClick={() => setSelectedFile(null)}>
                 <X size={18} />
               </button>
             </div>
@@ -333,8 +596,8 @@ export default function RequestApprovalDetailsPage() {
             <p>{selectedFile}</p>
 
             <span>
-              Attachment preview will be available when the actual file
-              is connected.
+              Attachment preview will be available when the actual file is
+              connected.
             </span>
           </div>
         </div>
@@ -360,12 +623,6 @@ export default function RequestApprovalDetailsPage() {
           font-size: 26px;
           font-weight: 700;
           color: #005461;
-        }
-
-        .page-header p {
-          margin: 0;
-          color: #82969c;
-          font-size: 14px;
         }
 
         .approval-grid {

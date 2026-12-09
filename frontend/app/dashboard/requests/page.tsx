@@ -14,6 +14,7 @@ import {
   XCircle,
   Wallet,
   ChevronDown,
+  ShieldCheck,
 } from "lucide-react";
 
 import Sidebar from "../../components/Sidebar";
@@ -23,7 +24,13 @@ import { navigate } from "../../utils/navigation";
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
 
-type RequestStatus = "Pending" | "Approved" | "Rejected" | "Paid" | "Settled";
+type RequestStatus =
+  | "Pending"
+  | "Supervisor Approved"
+  | "Approved"
+  | "Rejected"
+  | "Paid"
+  | "Settled";
 type RequestType = "Petty Cash" | "IOU";
 
 type ApiRequestRow = {
@@ -65,11 +72,16 @@ function mapType(raw?: string): RequestType {
 
 function mapStatus(raw?: string): RequestStatus {
   const upper = String(raw || "PENDING").toUpperCase();
+  if (upper === "SUPERVISOR_APPROVED") return "Supervisor Approved";
   if (upper === "APPROVED") return "Approved";
   if (upper === "REJECTED") return "Rejected";
   if (upper === "PAID") return "Paid";
   if (upper === "SETTLED") return "Settled";
   return "Pending";
+}
+
+function getStatusClass(status: RequestStatus): string {
+  return status.toLowerCase().replace(/\s+/g, "-");
 }
 
 function formatRequestNo(id: number, type: RequestType): string {
@@ -180,13 +192,21 @@ export default function RequestsPage() {
 
   const totalRequests = requests.length;
   const pendingCount = requests.filter((r) => r.status === "Pending").length;
+  const supervisorApprovedCount = requests.filter(
+    (r) => r.status === "Supervisor Approved"
+  ).length;
   const approvedCount = requests.filter((r) => r.status === "Approved").length;
   const rejectedCount = requests.filter((r) => r.status === "Rejected").length;
-  const paidCount = requests.filter((r) => r.status === "Paid").length;
+  const paidCount = requests.filter(
+    (r) => r.status === "Paid" || r.status === "Settled"
+  ).length;
   const pettyCashCount = requests.filter(
     (r) => r.type === "Petty Cash"
   ).length;
   const iouCount = requests.filter((r) => r.type === "IOU").length;
+
+  const isSupervisor = profileRole.trim().toLowerCase() === "supervisor";
+  const tableTitle = isSupervisor ? "Department Requests" : "All Requests";
 
   const openRequest = (request: RequestRecord) => {
     router.push(`/dashboard/requests/${request.id}`);
@@ -300,6 +320,16 @@ export default function RequestsPage() {
             </article>
 
             <article className="request-summary-card">
+              <div className="summary-card-icon supervisor">
+                <ShieldCheck size={20} />
+              </div>
+              <div>
+                <p>Supervisor Approved</p>
+                <h2>{supervisorApprovedCount}</h2>
+              </div>
+            </article>
+
+            <article className="request-summary-card">
               <div className="summary-card-icon approved">
                 <CheckCircle2 size={20} />
               </div>
@@ -374,7 +404,7 @@ export default function RequestsPage() {
           <section className="requests-table-card">
             <div className="requests-table-heading">
               <div>
-                <h2>All Requests</h2>
+                <h2>{tableTitle}</h2>
               </div>
 
               <span className="request-count">
@@ -401,6 +431,7 @@ export default function RequestsPage() {
                 >
                   <option value="All">All Statuses</option>
                   <option value="Pending">Pending</option>
+                  <option value="Supervisor Approved">Supervisor Approved</option>
                   <option value="Approved">Approved</option>
                   <option value="Rejected">Rejected</option>
                   <option value="Paid">Paid</option>
@@ -494,7 +525,9 @@ export default function RequestsPage() {
 
                         <td>
                           <span
-                            className={`request-status-badge ${request.status.toLowerCase()}`}
+                            className={`request-status-badge ${getStatusClass(
+                              request.status
+                            )}`}
                           >
                             {request.status}
                           </span>
@@ -628,7 +661,7 @@ export default function RequestsPage() {
 
         .request-summary-grid {
           display: grid;
-          grid-template-columns: repeat(5, minmax(0, 1fr));
+          grid-template-columns: repeat(6, minmax(0, 1fr));
           gap: 14px;
           margin-bottom: 20px;
         }
@@ -665,6 +698,11 @@ export default function RequestsPage() {
           color: #d79516;
         }
 
+        .summary-card-icon.supervisor {
+          background: #e8f1fc;
+          color: #2c67b2;
+        }
+
         .summary-card-icon.approved {
           background: #e5f6ef;
           color: #19976d;
@@ -676,8 +714,8 @@ export default function RequestsPage() {
         }
 
         .summary-card-icon.paid {
-          background: #e9f1fc;
-          color: #477bb7;
+          background: #eef6f6;
+          color: #087d7c;
         }
 
         .request-summary-card p {
@@ -904,6 +942,11 @@ export default function RequestsPage() {
           color: #b67c08;
         }
 
+        .request-status-badge.supervisor-approved {
+          background: #e8f1fc;
+          color: #2c67b2;
+        }
+
         .request-status-badge.approved {
           background: #e3f5eb;
           color: #168451;
@@ -957,7 +1000,7 @@ export default function RequestsPage() {
           font-size: 11px;
         }
 
-        @media (max-width: 1100px) {
+        @media (max-width: 1280px) {
           .request-summary-grid {
             grid-template-columns: repeat(3, minmax(0, 1fr));
           }

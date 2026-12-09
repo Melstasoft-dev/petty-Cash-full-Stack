@@ -1,13 +1,19 @@
-
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Search, Users, Download } from "lucide-react";
 import Sidebar from "../../../components/Sidebar";
+import { getActiveSession, getAuthHeaders } from "../../../utils/session";
+import { navigate } from "../../../utils/navigation";
+
+const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
 
 type Decision = "Approved" | "Rejected";
 
 type ApprovalRecord = {
+  id: string;
   requestNo: string;
   requestedBy: string;
   type: string;
@@ -18,103 +24,81 @@ type ApprovalRecord = {
   reason: string;
 };
 
-const approvalRecords: ApprovalRecord[] = [
-  {
-    requestNo: "PCR-2026-0390",
-    requestedBy: "Nimal Perera",
-    type: "Expense",
-    amount: 2100,
-    decision: "Approved",
-    decidedBy: "Approver",
-    date: "2026-10-23",
-    reason: "Within budget",
-  },
-  {
-    requestNo: "PCR-2026-0388",
-    requestedBy: "Kasun Silva",
-    type: "IOU",
-    amount: 8000,
-    decision: "Approved",
-    decidedBy: "Approver",
-    date: "2026-10-23",
-    reason: "Event expenses",
-  },
-  {
-    requestNo: "PCR-2026-0385",
-    requestedBy: "Dilini Jayasinghe",
-    type: "Expense",
-    amount: 6400,
-    decision: "Rejected",
-    decidedBy: "Approver",
-    date: "2026-10-22",
-    reason: "Quotation missing",
-  },
-  {
-    requestNo: "PCR-2026-0381",
-    requestedBy: "Sanduni Fernando",
-    type: "Reimbursement",
-    amount: 950,
-    decision: "Approved",
-    decidedBy: "Approver",
-    date: "2026-10-21",
-    reason: "Receipt verified",
-  },
-  {
-    requestNo: "PCR-2026-0377",
-    requestedBy: "Finance (direct entry)",
-    type: "Direct entry",
-    amount: 1800,
-    decision: "Approved",
-    decidedBy: "Approver",
-    date: "2026-10-20",
-    reason: "Garbage collection",
-  },
-  {
-    requestNo: "PCR-2026-0372",
-    requestedBy: "Nimal Perera",
-    type: "Expense",
-    amount: 12500,
-    decision: "Rejected",
-    decidedBy: "Approver",
-    date: "2026-10-19",
-    reason: "Amount above limit",
-  },
-  {
-    requestNo: "PCR-2026-0369",
-    requestedBy: "Kasun Silva",
-    type: "Expense",
-    amount: 720,
-    decision: "Approved",
-    decidedBy: "Approver",
-    date: "2026-10-18",
-    reason: "Tea and milk",
-  },
-];
+type ApiRequestSummary = {
+  request_id: number;
+  requested_by: number;
+  requested_by_name?: string;
+  request_type: string;
+  amount: string | number;
+  status: string;
+  created_at: string;
+};
+
+type ApiApprovalAction = {
+  approval_id: number;
+  request_id: number;
+  approver_id: number;
+  approver_name?: string;
+  action: string;
+  reason?: string | null;
+  action_at: string;
+};
 
 const getDateNumber = (date: string) => {
   const [year, month, day] = date.split("-").map(Number);
-  return Date.UTC(year, month - 1, day);
+  return Date.UTC(year, (month || 1) - 1, day || 1);
 };
 
 const formatDate = (date: string) => {
   const [year, month, day] = date.split("-").map(Number);
 
   const months = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
   ];
 
+  if (!year || !month || !day) return date;
   return `${String(day).padStart(2, "0")} ${months[month - 1]} ${year}`;
 };
 
+function toIsoDate(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+  return d.toISOString().slice(0, 10);
+}
+
+function mapRequestTypeLabel(rawType?: string): string {
+  const upper = String(rawType || "").toUpperCase();
+  if (upper === "IOU") return "IOU";
+  return "Expense";
+}
+
 export default function ApprovalHistoryPage() {
+  const router = useRouter();
+
+  const [records, setRecords] = useState<ApprovalRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [profileName, setProfileName] = useState("Approver");
+  const [profileRole, setProfileRole] = useState("Request approver");
+
   const [search, setSearch] = useState("");
   const [headerSearch, setHeaderSearch] = useState("");
   const [decision, setDecision] = useState("All decisions");
   const [dateRange, setDateRange] = useState("Last 30 days");
   const [type, setType] = useState("All types");
 
-  // Current date is loaded only on the client.
   const [today, setToday] = useState<string | null>(null);
 
   useEffect(() => {
@@ -127,29 +111,167 @@ export default function ApprovalHistoryPage() {
     setToday(`${year}-${month}-${day}`);
   }, []);
 
+  useEffect(() => {
+    const session = getActiveSession();
+    setProfileName(session.fullName || "Approver");
+    setProfileRole(session.roleLabel || "Request approver");
+
+    async function loadHistory() {
+      setLoading(true);
+      setErrorMsg("");
+      try {
+        const listRes = await fetch(`${API_BASE_URL}/api/requests`, {
+          headers: getAuthHeaders(session.token),
+        });
+        const listData = await listRes.json();
+
+        if (!listRes.ok) {
+          setErrorMsg(listData.message || "Failed to load approval history.");
+          return;
+        }
+
+        const requestsList: ApiRequestSummary[] = Array.isArray(
+          listData.requests
+        )
+          ? listData.requests
+          : [];
+
+        const detailResults = await Promise.all(
+          requestsList.map(async (reqItem) => {
+            try {
+              const detailRes = await fetch(
+                `${API_BASE_URL}/api/requests/${reqItem.request_id}`,
+                { headers: getAuthHeaders(session.token) }
+              );
+              if (!detailRes.ok) return { reqItem, approvals: [] };
+              const detailData = await detailRes.json();
+              const actions: ApiApprovalAction[] = Array.isArray(
+                detailData.approvals
+              )
+                ? detailData.approvals
+                : [];
+              return { reqItem, approvals: actions };
+            } catch {
+              return { reqItem, approvals: [] };
+            }
+          })
+        );
+
+        const flattened: ApprovalRecord[] = [];
+        const typePrefix = (rawType?: string) =>
+          String(rawType || "").toUpperCase() === "IOU" ? "IOU" : "PCR";
+
+        for (const { reqItem, approvals } of detailResults) {
+          const reqNo = `${typePrefix(reqItem.request_type)}-${String(
+            reqItem.request_id
+          ).padStart(4, "0")}`;
+          const requesterName =
+            reqItem.requested_by_name || `User #${reqItem.requested_by}`;
+          const reqTypeLabel = mapRequestTypeLabel(reqItem.request_type);
+          const amountVal = Number(reqItem.amount || 0);
+
+          const decisionActions = approvals.filter((a) =>
+            ["APPROVED", "REJECTED", "SUPERVISOR_APPROVED"].includes(
+              String(a.action || "").toUpperCase()
+            )
+          );
+
+          if (decisionActions.length > 0) {
+            for (const act of decisionActions) {
+              const actUpper = String(act.action || "").toUpperCase();
+              const mappedDecision: Decision =
+                actUpper === "REJECTED" ? "Rejected" : "Approved";
+              const dateStr =
+                toIsoDate(act.action_at) || toIsoDate(reqItem.created_at);
+
+              flattened.push({
+                id: `${reqItem.request_id}-${act.approval_id}`,
+                requestNo: reqNo,
+                requestedBy: requesterName,
+                type: reqTypeLabel,
+                amount: amountVal,
+                decision: mappedDecision,
+                decidedBy: act.approver_name || `User #${act.approver_id}`,
+                date: dateStr,
+                reason:
+                  act.reason ||
+                  (actUpper === "SUPERVISOR_APPROVED"
+                    ? "Supervisor approved"
+                    : mappedDecision === "Approved"
+                    ? "Approved"
+                    : "Rejected"),
+              });
+            }
+          } else {
+            const stUpper = String(reqItem.status || "").toUpperCase();
+            if (
+              ["APPROVED", "REJECTED", "PAID", "SETTLED"].includes(stUpper)
+            ) {
+              flattened.push({
+                id: `${reqItem.request_id}-status`,
+                requestNo: reqNo,
+                requestedBy: requesterName,
+                type: reqTypeLabel,
+                amount: amountVal,
+                decision: stUpper === "REJECTED" ? "Rejected" : "Approved",
+                decidedBy: "Approver",
+                date: toIsoDate(reqItem.created_at),
+                reason:
+                  stUpper === "REJECTED" ? "Rejected" : "Approved for finance",
+              });
+            }
+          }
+        }
+
+        flattened.sort((a, b) =>
+          b.date !== a.date
+            ? b.date.localeCompare(a.date)
+            : b.id.localeCompare(a.id)
+        );
+
+        setRecords(flattened);
+      } catch {
+        setErrorMsg("Unable to connect to backend server.");
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    loadHistory();
+  }, []);
+
   const filteredRecords = useMemo(() => {
-    // Wait until the current date is available.
     if (!today && dateRange !== "All dates") {
       return [];
     }
 
     const term = search.toLowerCase().trim();
+    const topTerm = headerSearch.toLowerCase().trim();
 
-    return approvalRecords.filter((record) => {
+    return records.filter((record) => {
       const searchMatch =
+        !term ||
         record.requestNo.toLowerCase().includes(term) ||
-        record.requestedBy.toLowerCase().includes(term);
+        record.requestedBy.toLowerCase().includes(term) ||
+        record.decidedBy.toLowerCase().includes(term) ||
+        record.reason.toLowerCase().includes(term);
+
+      const headerMatch =
+        !topTerm ||
+        record.requestNo.toLowerCase().includes(topTerm) ||
+        record.requestedBy.toLowerCase().includes(topTerm) ||
+        record.type.toLowerCase().includes(topTerm) ||
+        record.decidedBy.toLowerCase().includes(topTerm) ||
+        record.reason.toLowerCase().includes(topTerm);
 
       const decisionMatch =
-        decision === "All decisions" ||
-        record.decision === decision;
+        decision === "All decisions" || record.decision === decision;
 
-      const typeMatch =
-        type === "All types" || record.type === type;
+      const typeMatch = type === "All types" || record.type === type;
 
       let dateMatch = true;
 
-      if (dateRange !== "All dates" && today) {
+      if (dateRange !== "All dates" && today && record.date) {
         const days = Math.floor(
           (getDateNumber(today) - getDateNumber(record.date)) /
             (1000 * 60 * 60 * 24)
@@ -165,13 +287,10 @@ export default function ApprovalHistoryPage() {
       }
 
       return (
-        searchMatch &&
-        decisionMatch &&
-        typeMatch &&
-        dateMatch
+        searchMatch && headerMatch && decisionMatch && typeMatch && dateMatch
       );
     });
-  }, [search, decision, dateRange, type, today]);
+  }, [records, search, headerSearch, decision, dateRange, type, today]);
 
   const formatAmount = (amount: number) =>
     amount.toLocaleString("en-US", {
@@ -210,10 +329,9 @@ export default function ApprovalHistoryPage() {
       )
       .join("\n");
 
-    const blob = new Blob(
-      ["\uFEFF" + csvContent],
-      { type: "text/csv;charset=utf-8;" }
-    );
+    const blob = new Blob(["\uFEFF" + csvContent], {
+      type: "text/csv;charset=utf-8;",
+    });
 
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -229,7 +347,10 @@ export default function ApprovalHistoryPage() {
 
   return (
     <div className="admin-layout">
-      <Sidebar activePage="Requests" />
+      <Sidebar
+        activePage="Approval History"
+        onNavigate={(page: string) => navigate(router, page)}
+      />
 
       <div className="admin-main">
         <header className="admin-topbar">
@@ -250,10 +371,8 @@ export default function ApprovalHistoryPage() {
             </div>
 
             <div>
-              <p className="profile-name">Admin User</p>
-              <p className="profile-role">
-                System administrator
-              </p>
+              <p className="profile-name">{profileName}</p>
+              <p className="profile-role">{profileRole}</p>
             </div>
           </div>
         </header>
@@ -262,7 +381,6 @@ export default function ApprovalHistoryPage() {
           <div className="history-header">
             <div>
               <h1>Approval History</h1>
-              
             </div>
 
             <button
@@ -305,10 +423,7 @@ export default function ApprovalHistoryPage() {
                 <option>All dates</option>
               </select>
 
-              <select
-                value={type}
-                onChange={(e) => setType(e.target.value)}
-              >
+              <select value={type} onChange={(e) => setType(e.target.value)}>
                 <option>All types</option>
                 <option>Expense</option>
                 <option>IOU</option>
@@ -316,6 +431,18 @@ export default function ApprovalHistoryPage() {
                 <option>Direct entry</option>
               </select>
             </div>
+
+            {errorMsg && (
+              <p
+                style={{
+                  color: "#c73535",
+                  fontSize: "12px",
+                  marginBottom: "12px",
+                }}
+              >
+                {errorMsg}
+              </p>
+            )}
 
             <div className="history-table-wrapper">
               <table className="history-table">
@@ -333,38 +460,46 @@ export default function ApprovalHistoryPage() {
                 </thead>
 
                 <tbody>
-                  {filteredRecords.map((record) => (
-                    <tr key={record.requestNo}>
-                      <td className="request-number">
-                        {record.requestNo}
+                  {loading ? (
+                    <tr>
+                      <td colSpan={8} className="empty-row">
+                        Loading approval history...
                       </td>
-
-                      <td>{record.requestedBy}</td>
-                      <td>{record.type}</td>
-
-                      <td className="amount">
-                        {formatAmount(record.amount)}
-                      </td>
-
-                      <td>
-                        <span
-                          className={`decision-badge ${
-                            record.decision === "Approved"
-                              ? "approved"
-                              : "rejected"
-                          }`}
-                        >
-                          {record.decision}
-                        </span>
-                      </td>
-
-                      <td>{record.decidedBy}</td>
-                      <td>{formatDate(record.date)}</td>
-                      <td>{record.reason}</td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredRecords.map((record) => (
+                      <tr key={record.id}>
+                        <td className="request-number">
+                          {record.requestNo}
+                        </td>
 
-                  {filteredRecords.length === 0 && (
+                        <td>{record.requestedBy}</td>
+                        <td>{record.type}</td>
+
+                        <td className="amount">
+                          {formatAmount(record.amount)}
+                        </td>
+
+                        <td>
+                          <span
+                            className={`decision-badge ${
+                              record.decision === "Approved"
+                                ? "approved"
+                                : "rejected"
+                            }`}
+                          >
+                            {record.decision}
+                          </span>
+                        </td>
+
+                        <td>{record.decidedBy}</td>
+                        <td>{formatDate(record.date)}</td>
+                        <td>{record.reason}</td>
+                      </tr>
+                    ))
+                  )}
+
+                  {!loading && filteredRecords.length === 0 && (
                     <tr>
                       <td colSpan={8} className="empty-row">
                         {!today && dateRange !== "All dates"
@@ -378,7 +513,7 @@ export default function ApprovalHistoryPage() {
             </div>
 
             <p className="history-footer">
-              Showing {filteredRecords.length} of 46 decisions
+              Showing {filteredRecords.length} of {records.length} decisions
             </p>
           </section>
         </main>

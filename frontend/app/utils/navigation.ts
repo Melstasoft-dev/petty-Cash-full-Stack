@@ -22,6 +22,7 @@ export const routes: Record<string, string> = {
 
   Requests: "/dashboard/requests",
   "My Requests": "/dashboard/requests",
+  "Department Requests": "/dashboard/requests",
   "Create IOU Request": "/dashboard/requests/iou",
   Payments: "/dashboard/payments",
   "Payment Management": "/dashboard/payments",
