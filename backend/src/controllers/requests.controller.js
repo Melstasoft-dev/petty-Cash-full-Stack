@@ -1,10 +1,42 @@
 const pool = require("../config/db");
 
+function getRoleNames(reqUser) {
+  const list = [];
+  if (Array.isArray(reqUser?.roles)) {
+    for (const r of reqUser.roles) {
+      if (r) list.push(String(r).trim().toLowerCase());
+    }
+  }
+  if (reqUser?.role) list.push(String(reqUser.role).trim().toLowerCase());
+  if (reqUser?.roleName) list.push(String(reqUser.roleName).trim().toLowerCase());
+  return [...new Set(list)];
+}
+
+function hasRole(reqUser, ...candidates) {
+  const roles = getRoleNames(reqUser);
+  return candidates.some((c) => roles.includes(String(c).trim().toLowerCase()));
+}
+
 function isAdminUser(reqUser) {
-  const role = String(reqUser?.role || reqUser?.roleName || "")
-    .trim()
-    .toLowerCase();
-  return role === "admin" || role === "system administrator";
+  return hasRole(reqUser, "admin", "system administrator");
+}
+
+function isSupervisorUser(reqUser) {
+  return hasRole(reqUser, "supervisor", "department supervisor");
+}
+
+function isApproverUser(reqUser) {
+  return hasRole(reqUser, "approver");
+}
+
+async function getUserDepartmentId(client, reqUser) {
+  if (reqUser?.departmentId) return Number(reqUser.departmentId);
+  if (reqUser?.department_id) return Number(reqUser.department_id);
+  const res = await client.query(
+    `SELECT department_id FROM users WHERE user_id = $1 LIMIT 1`,
+    [reqUser.userId]
+  );
+  return res.rows[0]?.department_id ? Number(res.rows[0].department_id) : null;
 }
 
 async function getAccessibleCompanies(client, reqUser) {
@@ -32,10 +64,10 @@ function normalizeRequestType(raw) {
 function normalizeDecision(raw) {
   const cleaned = String(raw ?? "").trim().toUpperCase();
   if (cleaned === "APPROVE" || cleaned === "APPROVED") {
-    return { action: "APPROVED", nextStatus: "APPROVED" };
+    return "APPROVE";
   }
   if (cleaned === "REJECT" || cleaned === "REJECTED") {
-    return { action: "REJECTED", nextStatus: "REJECTED" };
+    return "REJECT";
   }
   return null;
 }
@@ -89,6 +121,36 @@ const REQUEST_SELECT = `
   JOIN users sub_user ON sub_user.user_id = pcr.user_id
 `;
 
+async function buildScopeFilter(client, reqUser, paramStartIndex = 2) {
+  if (isAdminUser(reqUser)) {
+    return { clause: "", params: [] };
+  }
+
+  if (isApproverUser(reqUser)) {
+    return {
+      clause: ` AND UPPER(pcr.status) IN ('SUPERVISOR_APPROVED', 'APPROVED', 'PAID', 'SETTLED', 'REJECTED')`,
+      params: [],
+    };
+  }
+
+  if (isSupervisorUser(reqUser)) {
+    const deptId = await getUserDepartmentId(client, reqUser);
+    if (deptId) {
+      return {
+        clause: ` AND (pcr.department_id = $${paramStartIndex} OR pcr.requested_by = $${
+          paramStartIndex + 1
+        } OR pcr.user_id = $${paramStartIndex + 1})`,
+        params: [deptId, reqUser.userId],
+      };
+    }
+  }
+
+  return {
+    clause: ` AND (pcr.requested_by = $${paramStartIndex} OR pcr.user_id = $${paramStartIndex})`,
+    params: [reqUser.userId],
+  };
+}
+
 async function listRequests(req, res) {
   const client = await pool.connect();
   try {
@@ -105,20 +167,13 @@ async function listRequests(req, res) {
       });
     }
 
-    const admin = isAdminUser(req.user);
-    const reqQuery = admin
-      ? `${REQUEST_SELECT}
-         WHERE pcr.company_id = ANY($1::bigint[])
-         ORDER BY pcr.created_at DESC, pcr.request_id DESC`
-      : `${REQUEST_SELECT}
-         WHERE pcr.company_id = ANY($1::bigint[])
-           AND (pcr.requested_by = $2 OR pcr.user_id = $2)
-         ORDER BY pcr.created_at DESC, pcr.request_id DESC`;
-
-    const reqParams = admin ? [companyIds] : [companyIds, req.user.userId];
+    const scope = await buildScopeFilter(client, req.user, 2);
+    const reqQuery = `${REQUEST_SELECT}
+       WHERE pcr.company_id = ANY($1::bigint[])${scope.clause}
+       ORDER BY pcr.created_at DESC, pcr.request_id DESC`;
 
     const [reqRes, deptRes, catRes, userRes] = await Promise.all([
-      client.query(reqQuery, reqParams),
+      client.query(reqQuery, [companyIds, ...scope.params]),
       client.query(
         `SELECT department_id, company_id, code, status
          FROM department
@@ -166,17 +221,13 @@ async function getRequestById(req, res) {
       return res.status(400).json({ message: "Invalid request ID." });
     }
 
-    const admin = isAdminUser(req.user);
-    const ownerFilter = admin
-      ? ""
-      : " AND (pcr.requested_by = $2 OR pcr.user_id = $2)";
-
+    const scope = await buildScopeFilter(client, req.user, 4);
     const reqRes = await client.query(
       `${REQUEST_SELECT}
        WHERE pcr.request_id = $1
-         AND (c.owner_user_id = $2 OR c.created_by = $2 OR c.company_id = $3)${ownerFilter}
+         AND (c.owner_user_id = $2 OR c.created_by = $2 OR c.company_id = $3)${scope.clause}
        LIMIT 1`,
-      [requestId, req.user.userId, req.user.companyId]
+      [requestId, req.user.userId, req.user.companyId, ...scope.params]
     );
 
     if (reqRes.rows.length === 0) {
@@ -331,12 +382,22 @@ async function createRequest(req, res) {
         .json({ message: "Category does not belong to the selected company." });
     }
 
+    // If a Supervisor submits a request, bypass the supervisor stage and send straight to Approver
+    const creatorIsSupervisorOnly =
+      isSupervisorUser(req.user) &&
+      !isAdminUser(req.user) &&
+      !isApproverUser(req.user);
+
+    const initialStatus = creatorIsSupervisorOnly
+      ? "SUPERVISOR_APPROVED"
+      : "PENDING";
+
     const insertRes = await client.query(
       `INSERT INTO petty_cash_request (
          company_id, department_id, requested_by, category_id, user_id,
          request_type, amount, purpose, status
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING')
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING request_id, company_id, department_id, requested_by, category_id,
                  user_id, request_type, amount, purpose, status, created_at`,
       [
@@ -348,10 +409,20 @@ async function createRequest(req, res) {
         requestType,
         amount,
         purpose,
+        initialStatus,
       ]
     );
 
     const created = insertRes.rows[0];
+
+    if (creatorIsSupervisorOnly) {
+      await client.query(
+        `INSERT INTO approval_action (request_id, approver_id, action, reason)
+         VALUES ($1, $2, 'SUPERVISOR_APPROVED', 'Submitted by department supervisor')`,
+        [created.request_id, enteredByUserId]
+      );
+    }
+
     await writeAudit(
       client,
       companyId,
@@ -364,7 +435,9 @@ async function createRequest(req, res) {
     inTransaction = false;
 
     return res.status(201).json({
-      message: "Request submitted successfully.",
+      message: creatorIsSupervisorOnly
+        ? "Request submitted and sent to Approver."
+        : "Request submitted successfully.",
       request: {
         ...created,
         company_name: targetUser.company_name,
@@ -388,28 +461,34 @@ async function decideRequest(req, res) {
   let inTransaction = false;
   try {
     const requestId = Number(req.params.id);
-    const decision = normalizeDecision(req.body?.decision ?? req.body?.action);
+    const decisionAction = normalizeDecision(
+      req.body?.decision ?? req.body?.action
+    );
     const reason = String(req.body?.reason ?? "").trim() || null;
 
     if (!Number.isInteger(requestId) || requestId <= 0) {
       return res.status(400).json({ message: "Invalid request ID." });
     }
-    if (!decision) {
+    if (!decisionAction) {
       return res
         .status(400)
         .json({ message: "Decision must be APPROVE or REJECT." });
     }
 
+    const admin = isAdminUser(req.user);
+    const supervisor = isSupervisorUser(req.user);
+    const approver = isApproverUser(req.user);
+
     await client.query("BEGIN");
     inTransaction = true;
 
     const reqRes = await client.query(
-      `SELECT pcr.request_id, pcr.company_id, pcr.status
+      `SELECT pcr.request_id, pcr.company_id, pcr.department_id, pcr.requested_by, pcr.user_id, pcr.status
        FROM petty_cash_request pcr
        JOIN company c ON c.company_id = pcr.company_id
        WHERE pcr.request_id = $1
          AND (c.owner_user_id = $2 OR c.created_by = $2 OR c.company_id = $3)
-       FOR UPDATE`,
+       FOR UPDATE OF pcr`,
       [requestId, req.user.userId, req.user.companyId]
     );
 
@@ -420,12 +499,68 @@ async function decideRequest(req, res) {
     }
 
     const row = reqRes.rows[0];
-    if (String(row.status).toUpperCase() !== "PENDING") {
+    const currentStatus = String(row.status || "").toUpperCase();
+
+    if (supervisor && !admin && !approver) {
+      if (
+        Number(row.requested_by) === Number(req.user.userId) ||
+        Number(row.user_id) === Number(req.user.userId)
+      ) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return res.status(403).json({
+          message:
+            "You cannot approve your own request. Another supervisor in your department must review it.",
+        });
+      }
+
+      const supDeptId = await getUserDepartmentId(client, req.user);
+      if (!supDeptId || Number(row.department_id) !== supDeptId) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return res.status(403).json({
+          message:
+            "Supervisors can only review requests from their own department.",
+        });
+      }
+
+      if (currentStatus !== "PENDING") {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return res.status(409).json({
+          message: `Supervisor can only review PENDING requests (current status: '${row.status}').`,
+        });
+      }
+    } else if (approver && !admin) {
+      if (currentStatus !== "SUPERVISOR_APPROVED") {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return res.status(409).json({
+          message: `Approver can only review SUPERVISOR_APPROVED requests (current status: '${row.status}').`,
+        });
+      }
+    } else if (!admin) {
       await client.query("ROLLBACK");
       inTransaction = false;
-      return res.status(409).json({
-        message: `Cannot review request with status '${row.status}'.`,
+      return res.status(403).json({
+        message:
+          "Only Supervisor, Approver, or Admin can make approval decisions.",
       });
+    }
+
+    let nextStatus;
+    let recordedAction;
+
+    if (decisionAction === "REJECT") {
+      nextStatus = "REJECTED";
+      recordedAction = "REJECTED";
+    } else if (supervisor && !admin && !approver) {
+      nextStatus = "SUPERVISOR_APPROVED";
+      recordedAction = "SUPERVISOR_APPROVED";
+    } else {
+      // Approver approving SUPERVISOR_APPROVED (or Admin) moves straight to APPROVED for Finance
+      nextStatus = "APPROVED";
+      recordedAction = "APPROVED";
     }
 
     const updatedRes = await client.query(
@@ -434,20 +569,20 @@ async function decideRequest(req, res) {
        WHERE request_id = $2
        RETURNING request_id, company_id, department_id, requested_by, category_id,
                  user_id, request_type, amount, purpose, status, created_at`,
-      [decision.nextStatus, requestId]
+      [nextStatus, requestId]
     );
 
     await client.query(
       `INSERT INTO approval_action (request_id, approver_id, action, reason)
        VALUES ($1, $2, $3, $4)`,
-      [requestId, req.user.userId, decision.action, reason]
+      [requestId, req.user.userId, recordedAction, reason]
     );
 
     await writeAudit(
       client,
       row.company_id,
       req.user.userId,
-      decision.action === "APPROVED" ? "REQUEST_APPROVE" : "REQUEST_REJECT",
+      decisionAction === "APPROVE" ? "REQUEST_APPROVE" : "REQUEST_REJECT",
       requestId
     );
 
@@ -455,7 +590,7 @@ async function decideRequest(req, res) {
     inTransaction = false;
 
     return res.json({
-      message: `Request ${decision.action.toLowerCase()} successfully.`,
+      message: `Request updated to ${nextStatus.toLowerCase()}.`,
       request: updatedRes.rows[0],
     });
   } catch (err) {

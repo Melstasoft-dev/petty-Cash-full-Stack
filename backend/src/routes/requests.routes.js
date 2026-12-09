@@ -14,9 +14,25 @@ const router = express.Router();
 
 router.use(authenticateToken);
 
-router.get("/", authorizeRoles("Admin", "Company User"), listRequests);
-router.get("/:id", authorizeRoles("Admin", "Company User"), getRequestById);
-router.post("/", authorizeRoles("Admin", "Company User"), createRequest);
-router.post("/:id/decision", authorizeRoles("Admin"), decideRequest);
+router.get(
+  "/",
+  authorizeRoles("Admin", "Company User", "Supervisor", "Approver"),
+  listRequests
+);
+router.get(
+  "/:id",
+  authorizeRoles("Admin", "Company User", "Supervisor", "Approver"),
+  getRequestById
+);
+router.post(
+  "/",
+  authorizeRoles("Admin", "Company User", "Supervisor"),
+  createRequest
+);
+router.post(
+  "/:id/decision",
+  authorizeRoles("Admin", "Supervisor", "Approver"),
+  decideRequest
+);
 
 module.exports = router;

@@ -62,14 +62,14 @@ async function listPayments(req, res) {
         `SELECT
            p.payment_id,
            p.request_id,
-           p.account_id,
+           pca.account_id,
            p.paid_by,
-           p.paid_amount,
-           p.payment_method,
+           p.amount AS paid_amount,
+           'Cash'::text AS payment_method,
            p.paid_at,
            v.voucher_id,
            v.voucher_no,
-           v.generated_at AS voucher_generated_at,
+           v.voucher_date,
            pcr.request_type,
            pcr.amount AS approved_amount,
            pcr.purpose,
@@ -81,15 +81,21 @@ async function listPayments(req, res) {
            d.code AS department_code,
            req_user.full_name AS payee_name,
            paid_user.full_name AS paid_by_name,
-           pca.account_name
+           (d.code || ' Petty Cash Account') AS account_name
          FROM payment p
          JOIN petty_cash_request pcr ON pcr.request_id = p.request_id
          JOIN company c ON c.company_id = pcr.company_id
          JOIN department d ON d.department_id = pcr.department_id
          JOIN users req_user ON req_user.user_id = pcr.requested_by
          JOIN users paid_user ON paid_user.user_id = p.paid_by
-         JOIN petty_cash_account pca ON pca.account_id = p.account_id
-         LEFT JOIN voucher v ON v.payment_id = p.payment_id
+         LEFT JOIN voucher v ON v.voucher_id = p.voucher_id
+         LEFT JOIN LATERAL (
+           SELECT account_id
+           FROM petty_cash_account
+           WHERE department_id = pcr.department_id
+           ORDER BY account_id ASC
+           LIMIT 1
+         ) pca ON TRUE
          WHERE pcr.company_id = ANY($1::bigint[])
          ORDER BY p.paid_at DESC, p.payment_id DESC`,
         [companyIds]
@@ -124,20 +130,20 @@ async function listPayments(req, res) {
       client.query(
         `SELECT
            pca.account_id,
-           pca.company_id,
+           d.company_id,
            pca.department_id,
-           pca.account_name,
-           pca.float_limit,
+           (d.code || ' Petty Cash Account') AS account_name,
+           pca.opening_balance AS float_limit,
            pca.current_balance,
-           pca.status,
+           d.status,
            c.name AS company_name,
            d.code AS department_code
          FROM petty_cash_account pca
-         JOIN company c ON c.company_id = pca.company_id
-         LEFT JOIN department d ON d.department_id = pca.department_id
-         WHERE pca.company_id = ANY($1::bigint[])
-           AND UPPER(pca.status) = 'ACTIVE'
-         ORDER BY pca.account_name ASC`,
+         JOIN department d ON d.department_id = pca.department_id
+         JOIN company c ON c.company_id = d.company_id
+         WHERE d.company_id = ANY($1::bigint[])
+           AND UPPER(d.status) = 'ACTIVE'
+         ORDER BY d.code ASC, pca.account_id ASC`,
         [companyIds]
       ),
     ]);
@@ -216,7 +222,7 @@ async function createPayment(req, res) {
        JOIN users u ON u.user_id = pcr.requested_by
        WHERE pcr.request_id = $1
          AND (c.owner_user_id = $2 OR c.created_by = $2 OR c.company_id = $3)
-       FOR UPDATE`,
+       FOR UPDATE OF pcr`,
       [requestId, req.user.userId, req.user.companyId]
     );
 
@@ -245,10 +251,12 @@ async function createPayment(req, res) {
     }
 
     const accRes = await client.query(
-      `SELECT account_id, company_id, account_name, current_balance, status
-       FROM petty_cash_account
-       WHERE account_id = $1 AND company_id = $2
-       FOR UPDATE`,
+      `SELECT pca.account_id, pca.department_id, pca.current_balance,
+              d.company_id, d.code AS department_code, d.status
+       FROM petty_cash_account pca
+       JOIN department d ON d.department_id = pca.department_id
+       WHERE pca.account_id = $1 AND d.company_id = $2
+       FOR UPDATE OF pca`,
       [accountId, targetReq.company_id]
     );
 
@@ -265,7 +273,7 @@ async function createPayment(req, res) {
       await client.query("ROLLBACK");
       inTransaction = false;
       return res.status(400).json({
-        message: "Selected petty cash account is not active.",
+        message: "Selected petty cash account department is not active.",
       });
     }
 
@@ -280,38 +288,42 @@ async function createPayment(req, res) {
       });
     }
 
-    const paidAtValue = /^\d{4}-\d{2}-\d{2}$/.test(paidDateInput)
-      ? `${paidDateInput}T12:00:00.000Z`
-      : new Date().toISOString();
+    const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(paidDateInput)
+      ? paidDateInput
+      : new Date().toISOString().slice(0, 10);
+    const paidAtValue = `${voucherDate}T12:00:00.000Z`;
 
-    const paymentInsert = await client.query(
-      `INSERT INTO payment (
-         request_id, account_id, paid_by, paid_amount, payment_method, paid_at
-       )
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING payment_id, request_id, account_id, paid_by, paid_amount, payment_method, paid_at`,
-      [
-        requestId,
-        accountId,
-        req.user.userId,
-        paidAmount,
-        paymentMethod,
-        paidAtValue,
-      ]
-    );
-
-    const paymentRow = paymentInsert.rows[0];
     const year = new Date().getFullYear();
-    const voucherNo = `VCH-${year}-${String(paymentRow.payment_id).padStart(
-      5,
-      "0"
-    )}`;
+    const tempVoucherNo = `VCH-${year}-${Date.now()}`;
 
     const voucherInsert = await client.query(
-      `INSERT INTO voucher (payment_id, voucher_no)
+      `INSERT INTO voucher (voucher_no, voucher_date)
        VALUES ($1, $2)
-       RETURNING voucher_id, payment_id, voucher_no, generated_at`,
-      [paymentRow.payment_id, voucherNo]
+       RETURNING voucher_id, voucher_no, voucher_date, created_at`,
+      [tempVoucherNo, voucherDate]
+    );
+    const voucherRow = voucherInsert.rows[0];
+
+    const paymentInsert = await client.query(
+      `INSERT INTO payment (request_id, paid_by, amount, paid_at, voucher_id)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING payment_id, request_id, paid_by, amount, paid_at, voucher_id`,
+      [
+        requestId,
+        req.user.userId,
+        paidAmount,
+        paidAtValue,
+        voucherRow.voucher_id,
+      ]
+    );
+    const paymentRow = paymentInsert.rows[0];
+
+    const finalVoucherNo = `VCH-${year}-${String(
+      paymentRow.payment_id
+    ).padStart(5, "0")}`;
+    await client.query(
+      `UPDATE voucher SET voucher_no = $1 WHERE voucher_id = $2`,
+      [finalVoucherNo, voucherRow.voucher_id]
     );
 
     const newBalance = Number((currentBalance - paidAmount).toFixed(2));
@@ -322,10 +334,9 @@ async function createPayment(req, res) {
       [newBalance, accountId]
     );
 
-    const ledgerDesc = [
+    const ledgerRemarks = [
       `Payment for ${targetReq.request_type} #${requestId} (${targetReq.requester_name})`,
       paymentMethod,
-      referenceNo ? `Ref: ${referenceNo}` : "",
       remarks ? `Note: ${remarks}` : "",
     ]
       .filter(Boolean)
@@ -333,10 +344,17 @@ async function createPayment(req, res) {
 
     await client.query(
       `INSERT INTO cash_ledger (
-         account_id, entry_type, amount, reference_type, reference_id, description
+         account_id, transaction_type, amount, reference_no, transaction_date, remarks, created_by
        )
-       VALUES ($1, 'DISBURSEMENT', $2, 'payment', $3, $4)`,
-      [accountId, paidAmount, paymentRow.payment_id, ledgerDesc]
+       VALUES ($1, 'DISBURSEMENT', $2, $3, $4, $5, $6)`,
+      [
+        accountId,
+        paidAmount,
+        referenceNo || finalVoucherNo,
+        paidAtValue,
+        ledgerRemarks,
+        req.user.userId,
+      ]
     );
 
     await client.query(
@@ -361,14 +379,17 @@ async function createPayment(req, res) {
       message: "Payment recorded and voucher generated.",
       payment: {
         ...paymentRow,
-        voucher_no: voucherInsert.rows[0].voucher_no,
-        voucher_generated_at: voucherInsert.rows[0].generated_at,
+        paid_amount: paymentRow.amount,
+        payment_method: paymentMethod,
+        account_id: accountId,
+        voucher_no: finalVoucherNo,
+        voucher_date: voucherRow.voucher_date,
         request_type: targetReq.request_type,
         purpose: targetReq.purpose,
         payee_name: targetReq.requester_name,
         company_name: targetReq.company_name,
         department_code: targetReq.department_code,
-        account_name: account.account_name,
+        account_name: `${account.department_code} Petty Cash Account`,
         new_account_balance: newBalance,
       },
     });

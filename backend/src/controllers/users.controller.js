@@ -89,17 +89,28 @@ async function listUsers(req, res) {
          u.email,
          u.status,
          u.created_at,
-         COALESCE(
-           (
-             SELECT r.role_name
-             FROM user_role ur
-             JOIN roles r ON r.role_id = ur.role_id
-             WHERE ur.user_id = u.user_id
-             ORDER BY ur.user_role_id ASC
-             LIMIT 1
-           ),
-           'Company User'
-         ) AS role_name
+        COALESCE(
+  (
+    SELECT r.role_name
+    FROM user_role ur
+    JOIN roles r ON r.role_id = ur.role_id
+    WHERE ur.user_id = u.user_id
+    ORDER BY
+      CASE WHEN LOWER(r.role_name) = 'supervisor' THEN 0 ELSE 1 END,
+      ur.user_role_id ASC
+    LIMIT 1
+  ),
+  'Company User'
+) AS role_name,
+COALESCE(
+  (
+    SELECT ARRAY_AGG(r.role_name ORDER BY ur.user_role_id ASC)
+    FROM user_role ur
+    JOIN roles r ON r.role_id = ur.role_id
+    WHERE ur.user_id = u.user_id
+  ),
+  ARRAY['Company User']::varchar[]
+) AS roles
        FROM users u
        LEFT JOIN company c ON c.company_id = u.company_id
        LEFT JOIN department d ON d.department_id = u.department_id

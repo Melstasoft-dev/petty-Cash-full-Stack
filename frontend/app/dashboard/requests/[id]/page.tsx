@@ -58,6 +58,13 @@ function formatDateTime(iso?: string): string {
   return d.toISOString().replace("T", " ").slice(0, 16);
 }
 
+function formatStatusLabel(statusUpper: string): string {
+  if (statusUpper === "SUPERVISOR_APPROVED") return "Supervisor Approved";
+  return (
+    statusUpper.charAt(0).toUpperCase() + statusUpper.slice(1).toLowerCase()
+  );
+}
+
 export default function RequestDetailsPage() {
   const router = useRouter();
   const params = useParams<{ id: string }>();
@@ -73,9 +80,14 @@ export default function RequestDetailsPage() {
   const [profileName, setProfileName] = useState("Admin User");
   const [profileRole, setProfileRole] = useState("Admin");
 
-  const canApprove =
-    profileRole.trim().toLowerCase() === "admin" ||
-    profileRole.trim().toLowerCase() === "system administrator";
+  const normalizedRole = profileRole.trim().toLowerCase();
+  const isSupervisor =
+    normalizedRole === "supervisor" || normalizedRole === "department supervisor";
+
+  const statusUpper = String(requestData?.status || "PENDING").toUpperCase();
+
+  // Only Supervisor approves/rejects PENDING requests here; final approval happens in the Approver section
+  const canSupervisorApprove = isSupervisor && statusUpper === "PENDING";
 
   const loadDetails = useCallback(async () => {
     if (!requestId) return;
@@ -110,7 +122,7 @@ export default function RequestDetailsPage() {
   }, [loadDetails]);
 
   async function handleDecision(decision: "APPROVE" | "REJECT") {
-    if (!requestId || !canApprove) return;
+    if (!requestId || !canSupervisorApprove) return;
     setErrorMsg("");
     setSubmittingDecision(true);
     try {
@@ -153,9 +165,18 @@ export default function RequestDetailsPage() {
       )}`
     : "—";
 
-  const statusUpper = String(requestData?.status || "PENDING").toUpperCase();
-  const statusLabel =
-    statusUpper.charAt(0).toUpperCase() + statusUpper.slice(1).toLowerCase();
+  const statusLabel = formatStatusLabel(statusUpper);
+
+  const supervisorDone = [
+    "SUPERVISOR_APPROVED",
+    "APPROVED",
+    "PAID",
+    "SETTLED",
+  ].includes(statusUpper);
+  const finalApprovedDone = ["APPROVED", "PAID", "SETTLED"].includes(
+    statusUpper
+  );
+  const paidDone = ["PAID", "SETTLED"].includes(statusUpper);
 
   const timeline = [
     {
@@ -170,28 +191,44 @@ export default function RequestDetailsPage() {
     },
     {
       step: "2",
-      title: "Approval Review",
-      description:
-        approvals.length > 0
-          ? `${approvals[approvals.length - 1].action} by ${
-              approvals[approvals.length - 1].approver_name || "Approver"
-            }`
-          : statusUpper === "PENDING"
-          ? "Awaiting approver"
-          : "Reviewed",
-      status: statusUpper === "PENDING" ? "current" : "completed",
+      title: "Supervisor Approval",
+      description: supervisorDone
+        ? `Approved by ${
+            approvals.find((a) => a.action === "SUPERVISOR_APPROVED")
+              ?.approver_name ||
+            approvals[0]?.approver_name ||
+            "Supervisor"
+          }`
+        : statusUpper === "PENDING"
+        ? "Awaiting department supervisor"
+        : statusUpper === "REJECTED"
+        ? "Rejected"
+        : "Pending",
+      status: supervisorDone
+        ? "completed"
+        : statusUpper === "PENDING"
+        ? "current"
+        : "waiting",
     },
     {
       step: "3",
+      title: "Final Approval",
+      description: finalApprovedDone
+        ? "Completed in Approver section"
+        : statusUpper === "SUPERVISOR_APPROVED"
+        ? "Pending in Approver section"
+        : "Not completed",
+      status: finalApprovedDone
+        ? "completed"
+        : statusUpper === "SUPERVISOR_APPROVED"
+        ? "current"
+        : "waiting",
+    },
+    {
+      step: "4",
       title: "Payment",
-      description:
-        statusUpper === "PAID" || statusUpper === "SETTLED"
-          ? "Completed"
-          : "Not completed",
-      status:
-        statusUpper === "PAID" || statusUpper === "SETTLED"
-          ? "completed"
-          : "waiting",
+      description: paidDone ? "Completed" : "Not completed",
+      status: paidDone ? "completed" : "waiting",
     },
   ];
 
@@ -265,7 +302,11 @@ export default function RequestDetailsPage() {
             <section className="dashboard-panel request-details-card">
               <div className="request-card-heading">
                 <h2>Request Details</h2>
-                <span className={`request-status ${statusUpper.toLowerCase()}`}>
+                <span
+                  className={`request-status ${statusUpper
+                    .toLowerCase()
+                    .replace(/_/g, "-")}`}
+                >
                   {statusLabel}
                 </span>
               </div>
@@ -318,7 +359,7 @@ export default function RequestDetailsPage() {
                 <p>{requestData.purpose}</p>
               </div>
 
-              {canApprove && statusUpper === "PENDING" && (
+              {canSupervisorApprove && (
                 <div
                   style={{
                     marginTop: "20px",
@@ -338,7 +379,7 @@ export default function RequestDetailsPage() {
                       marginBottom: "8px",
                     }}
                   >
-                    Approval / Rejection Note (optional)
+                    Supervisor Review Note (optional)
                   </label>
                   <input
                     id="approvalReasonInput"
@@ -374,7 +415,9 @@ export default function RequestDetailsPage() {
                         cursor: "pointer",
                       }}
                     >
-                      {submittingDecision ? "Processing..." : "Approve Request"}
+                      {submittingDecision
+                        ? "Processing..."
+                        : "Approve (Supervisor)"}
                     </button>
                     <button
                       type="button"
